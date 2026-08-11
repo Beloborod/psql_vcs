@@ -12,9 +12,13 @@ CREATE_TABLE_SCHEMAS: LiteralString = """CREATE TABLE IF NOT EXISTS
                     id UUID PRIMARY KEY
                     DEFAULT uuid_generate_v4(),
                     name CHARACTER VARYING (40) NOT NULL,
-                    step SMALLINT NOT NULL, schema JSONB NOT NULL UNIQUE,
+                    step SMALLINT NOT NULL, schema JSONB NOT NULL,
                     sql_request CHARACTER VARYING NOT NULL,
-                    created_at TIMESTAMPTZ DEFAULT NOW()
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    schema_hash CHARACTER VARYING
+                        GENERATED ALWAYS AS (md5(schema::text)) STORED,
+                    CONSTRAINT schemas_schema_hash_key
+                        UNIQUE (schema_hash)
                 );
                                """
 
