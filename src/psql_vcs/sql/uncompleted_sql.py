@@ -66,4 +66,17 @@ DROP_DATABASE: LiteralString = """DROP DATABASE IF EXISTS {};"""
 LOAD_MIGRATION: LiteralString = """INSERT INTO migrations.schemas
                            (id, name, step, schema, sql_request, created_at)
                            VALUES (%s, %s, %s, %s, %s, %s)
-                               ON CONFLICT DO NOTHING"""
+                        ON CONFLICT (id) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            step = EXCLUDED.step,
+                            schema = EXCLUDED.schema,
+                            sql_request = EXCLUDED.sql_request,
+                            created_at = EXCLUDED.created_at
+                        WHERE
+                            m.name IS DISTINCT FROM EXCLUDED.name
+                            OR m.step IS DISTINCT FROM EXCLUDED.step
+                            OR m.schema IS DISTINCT FROM EXCLUDED.schema
+                            OR m.sql_request IS DISTINCT
+                            FROM EXCLUDED.sql_request
+                            OR m.created_at IS DISTINCT
+                            FROM EXCLUDED.created_at"""
