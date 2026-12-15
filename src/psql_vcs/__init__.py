@@ -10,4 +10,4 @@ setup_logger()
 
 __all__ = ["PostgresMigrator", "AuthArgs", "URLArgs"]
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
