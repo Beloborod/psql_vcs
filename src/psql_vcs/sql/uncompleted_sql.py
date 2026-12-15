@@ -63,7 +63,7 @@ DISCONNECT_FROM_DB: LiteralString = """
 
 DROP_DATABASE: LiteralString = """DROP DATABASE IF EXISTS {};"""
 
-LOAD_MIGRATION: LiteralString = """INSERT INTO migrations.schemas
+LOAD_MIGRATION: LiteralString = """INSERT INTO migrations.schemas AS m
                            (id, name, step, schema, sql_request, created_at)
                            VALUES (%s, %s, %s, %s, %s, %s)
                         ON CONFLICT (id) DO UPDATE SET
