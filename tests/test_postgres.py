@@ -1,4 +1,6 @@
+import json
 import os
+from copy import deepcopy
 from uuid import uuid4
 
 import psycopg
@@ -66,3 +68,106 @@ def test_catalog(db):
         )
     )
     assert snapshot == m._extract_schema()
+
+
+def create_target(db, ddl):
+    m, admin, name = db
+    admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    with connect(m) as conn:
+        conn.execute(ddl)
+    return m._extract_schema()
+
+
+def test_old_file_and_group(db, tmp_path):
+    m, _, name = db
+    actual = create_target(db, "CREATE TABLE t(b text, a int)")
+    saved = deepcopy(actual)
+    columns = saved["tables"]["public.t"]
+    columns.reverse()
+    for pos, col in enumerate(columns, 1):
+        col["position"] = pos
+    m._save_schema_diff(saved, "CREATE TABLE t(a int, b text)")
+    file = tmp_path / "old.json"
+    m.save_migrations(str(file))
+    original = json.loads(file.read_text())
+    m.load_migrations(str(file))
+    m.save_migrations(str(file))
+    assert original == json.loads(file.read_text())
+    m.migration_name = "another"
+    m._save_schema_diff(actual, "SELECT 1")
+    m.migration_name = name
+    current = m._schema_compare(actual)
+    assert current.name == name
+    assert current.current_version == 0
+
+
+def test_clean_then_ambiguous(db):
+    m, admin, name = db
+    ddl = "CREATE TABLE t(a int, b int)"
+    initial = create_target(db, ddl)
+    m._save_schema_diff(initial, ddl)
+    reordered = deepcopy(initial)
+    reordered["tables"]["public.t"].reverse()
+    m._save_schema_diff(reordered, "INSERT INTO t VALUES(1,2)")
+    admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+    m.migrate_to_last_version()
+    with pytest.raises(RuntimeError, match="Ambiguous.*0.*1"):
+        m.migrate_to_last_version()
+    with connect(m) as conn:
+        assert conn.execute("SELECT * FROM t").fetchall() == [(1, 2)]
+
+
+def test_legacy_fk(db):
+    m, admin, _ = db
+    old = create_target(db, DDL)
+    for fk in old["foreign_keys"]:
+        for field in ("columns", "ref_columns"):
+            fk[field] = sorted(fk[field] * 2)
+    m._save_schema_diff(old, DDL)
+    m.migrate_to_last_version()
+    with connect(m) as conn:
+        conn.execute(
+            "ALTER TABLE child DROP CONSTRAINT fk, "
+            "ADD CONSTRAINT fk FOREIGN KEY(b,a) "
+            "REFERENCES parent(y,x)"
+        )
+    with pytest.raises(RuntimeError, match="Scheme not found"):
+        m.migrate_to_last_version()
+    with psycopg.connect(m.migrations_dsn_obj.encoded_string()) as conn:
+        conn.execute("UPDATE migrations.schemas SET sql_request='bad sql'")
+    with pytest.raises(RuntimeError, match="legacy"):
+        m.migrate_to_last_version()
+    assert not admin.execute(
+        "SELECT datname FROM pg_database WHERE datname LIKE 'vcs_verify_%'"
+    ).fetchall()
+
+
+def test_update_once(db):
+    m, _, _ = db
+    first = create_target(db, "CREATE TABLE t(a int, b int)")
+    first["tables"]["public.t"].reverse()
+    m._save_schema_diff(first, "CREATE TABLE t(b int, a int)")
+    second = deepcopy(first)
+    second["tables"]["public.t"][0]["nullable"] = False
+    m._save_schema_diff(
+        second,
+        "ALTER TABLE t ALTER b SET NOT NULL; "
+        "INSERT INTO t(a,b) VALUES(1,2)",
+    )
+    m.migrate_to_last_version()
+    m.migrate_to_last_version()
+    with connect(m) as conn:
+        assert conn.execute("SELECT * FROM t").fetchall() == [(1, 2)]
+
+
+def test_duplicate_steps(db):
+    m, _, _ = db
+    first = create_target(db, "CREATE TABLE t(a int)")
+    m._save_schema_diff(first, "CREATE TABLE t(a int)")
+    second = deepcopy(first)
+    second["tables"]["public.t"][0]["type"] = "text"
+    m._save_schema_diff(second, "SELECT 1")
+    with psycopg.connect(m.migrations_dsn_obj.encoded_string()) as conn:
+        conn.execute("UPDATE migrations.schemas SET step=0")
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        m.migrate_to_last_version()

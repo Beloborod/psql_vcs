@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from json import dump, load
 from typing import LiteralString, cast
+from uuid import uuid4
 
 import results
 from psycopg import Error as PsycopgError
@@ -35,6 +36,7 @@ from ..sql import (
     SELECT_TABLE_INFO,
 )
 from . import PostgresRequester
+from .schema_identity import _normalize_schema, needs_replay
 
 logger = logging.getLogger(__name__)
 
@@ -268,7 +270,35 @@ class PostgresMigrator:
                     ),
                 )
 
-    def _schema_compare(self, schema: dict) -> CurrentSchema:
+    def _replay_schema(self, step: int) -> dict:
+        """Recover information lost by legacy extraction in a disposable DB."""
+        name = "vcs_verify_" + uuid4().hex
+        url, sep, query = (
+            self.main_migrations_dsn_obj.encoded_string().partition("?")
+        )
+        dsn = PostgresDsn(url.rsplit("/", 1)[0] + "/" + name + sep + query)
+        scripts = self._generate_map(-1, step)
+        with PostgresRequester(self.main_migrations_dsn_obj) as main:
+            with main.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL(CREATE_DATABASE).format(sql.Identifier(name))
+                )
+                try:
+                    with (
+                        PostgresRequester(dsn) as temp,
+                        temp.cursor() as target,
+                    ):
+                        for script in scripts:
+                            target.execute(cast(LiteralString, script))
+                    return _normalize_schema(self._extract_schema(dsn))
+                finally:
+                    cursor.execute(
+                        sql.SQL(DROP_DATABASE).format(sql.Identifier(name))
+                    )
+
+    def _schema_compare(
+        self, schema: dict, *, initial: bool = False
+    ) -> CurrentSchema:
         """
         Compare current schema of target database with available in migrations
         database Return name of chain group, current version in chain and max
@@ -284,23 +314,37 @@ class PostgresMigrator:
             with requester.cursor(row_factory=dict_row) as cursor:
                 cursor.execute(
                     FIND_MIGRATION,
-                    (Jsonb(schema),),
+                    {"name": self.migration_name, "snapshot": Jsonb(schema)},
                 )
-                search_result = cursor.fetchone()
-                if search_result is None:
-                    raise RuntimeError("Scheme not found")
+                rows = cursor.fetchall()
 
-                cursor.execute(
-                    FIND_MAX_VERSION,
-                    (search_result["name"],),
-                )
-                result = cursor.fetchone()
-                if result is None:
-                    raise RuntimeError("Scheme not found")
-                max_version = result["max_version"]
-                return CurrentSchema(
-                    search_result["name"], search_result["step"], max_version
-                )
+        actual = _normalize_schema(schema)
+        if len({row["step"] for row in rows}) != len(rows):
+            raise RuntimeError(
+                f"Duplicate migration steps in {self.migration_name}"
+            )
+        matches = []
+        for row in rows:
+            step = row["step"]
+            if initial and step != 0:
+                continue
+            expected = (
+                actual if row["is_exact"] else _normalize_schema(row["schema"])
+            )
+            if expected != actual and needs_replay(expected, actual):
+                try:
+                    expected = self._replay_schema(step)
+                except (PsycopgError, RuntimeError):
+                    raise RuntimeError(
+                        f"Cannot verify legacy migration at step {step}"
+                    ) from None
+            if expected == actual:
+                matches.append(step)
+        if not matches:
+            raise RuntimeError("Scheme not found")
+        if len(matches) != 1:
+            raise RuntimeError(f"Ambiguous migration steps: {matches}")
+        return CurrentSchema(self.migration_name, matches[0], rows[-1]["step"])
 
     def _generate_map(
         self, current_version: int, max_version: int
@@ -324,7 +368,9 @@ class PostgresMigrator:
                         (self.migration_name, current_version, max_version),
                     )
                     search_result = cursor.fetchall()
-                    if len(search_result) == 0:
+                    if [row["step"] for row in search_result] != list(
+                        range(current_version + 1, max_version + 1)
+                    ):
                         raise RuntimeError(
                             "Can't find schemas for {}, started on "
                             "{} and end on {} versions".format(
@@ -430,7 +476,13 @@ class PostgresMigrator:
                                 )
 
         schema = self._extract_schema()
-        migration_map = self._get_migration_map_by_schema(schema)
+        if exists:
+            migration_map = self._get_migration_map_by_schema(schema)
+        else:
+            # We just applied step zero, even if later data-only steps
+            # have an indistinguishable schema.
+            current = self._schema_compare(schema, initial=True)
+            migration_map = self._generate_map(0, current.max_version)
         with PostgresRequester(self.target_dsn_obj) as requester:
             with requester.cursor() as cursor:
                 for migration in migration_map:
@@ -495,10 +547,12 @@ class PostgresMigrator:
 
         schema = self._extract_schema()
 
-        if diff:
-            self._save_schema_diff(schema, diff)
-        else:
-            logger.info("No changes made for %s", self.migration_name)
+        indistinguishable = False
+        if diff and exists:
+            previous = self._extract_schema(self.test_dsn_obj)
+            indistinguishable = _normalize_schema(schema) == _normalize_schema(
+                previous
+            )
 
         with PostgresRequester(
             self.main_migrations_dsn_obj
@@ -515,6 +569,17 @@ class PostgresMigrator:
                         )
                     )
                 )
+
+        if indistinguishable:
+            # The generator also covers objects outside our snapshot.
+            # Do not silently discard DDL or create an ambiguous version.
+            raise RuntimeError(
+                "Generated SQL does not distinguish migration snapshots"
+            )
+        if diff:
+            self._save_schema_diff(schema, diff)
+        else:
+            logger.info("No changes made for %s", self.migration_name)
 
     def save_migrations(self, file: str) -> None:
         """

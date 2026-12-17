@@ -27,8 +27,16 @@ INSERT_NEW_MIGRATION: LiteralString = """
                     """
 
 FIND_MIGRATION: LiteralString = """
-                    SELECT name, step FROM migrations.schemas
-                        WHERE schema = %s;
+    WITH exact AS (
+        SELECT id FROM migrations.schemas
+        WHERE name = %(name)s
+          AND schema_hash = md5(%(snapshot)s::jsonb::text)
+          AND schema = %(snapshot)s::jsonb
+    )
+    SELECT m.id, m.step, m.schema, exact.id IS NOT NULL AS is_exact
+    FROM migrations.schemas m LEFT JOIN exact USING (id)
+    WHERE m.name = %(name)s
+    ORDER BY m.step, m.id;
                     """
 
 FIND_MAX_VERSION: LiteralString = """

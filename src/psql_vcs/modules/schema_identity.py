@@ -25,3 +25,23 @@ def _normalize_schema(schema: dict) -> dict:
     result["indexes"].sort(key=itemgetter("table", "name"))
     result["foreign_keys"].sort(key=itemgetter("constraint_name"))
     return result
+
+
+def needs_replay(expected: dict, actual: dict) -> bool:
+    """Detect lossy older snapshots, never infer pairs from sorted sets."""
+    if expected["tables"] != actual["tables"]:
+        return False
+    for fk in expected["foreign_keys"]:
+        columns = fk["columns"]
+        if len(columns) != len(set(columns)):
+            return True
+    # Older versions collapsed whitespace and stripped public. even in
+    # literals. Reproduce that transformation only to trigger verification.
+    if expected["indexes"] != actual["indexes"]:
+        legacy = deepcopy(actual["indexes"])
+        for index in legacy:
+            index["definition"] = " ".join(
+                index["definition"].split()
+            ).replace("public.", "")
+        return legacy == expected["indexes"]
+    return False
