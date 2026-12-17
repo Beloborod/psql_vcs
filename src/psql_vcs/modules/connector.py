@@ -32,7 +32,12 @@ class PostgresRequester:
             raise RuntimeError(f"Failed to connect to database: {e}") from None
 
         self._pool = ConnectionPool(
-            self._dsn, min_size=2, max_size=10, max_idle=300, max_lifetime=3600
+            self._dsn,
+            open=True,
+            min_size=2,
+            max_size=10,
+            max_idle=300,
+            max_lifetime=3600,
         )
 
     def __repr__(self) -> str:

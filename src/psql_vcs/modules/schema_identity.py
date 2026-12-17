@@ -29,9 +29,17 @@ def _normalize_schema(schema: dict) -> dict:
     return result
 
 
-def needs_replay(expected: dict, actual: dict) -> bool:
+def needs_replay(stored: dict, expected: dict, actual: dict) -> bool:
     """Detect lossy older snapshots, never infer pairs from sorted sets."""
     if expected["tables"] != actual["tables"]:
+        return False
+    if expected == actual:
+        # Old snapshots stripped every "public.", even inside literals.
+        # A changed literal can therefore match the damaged text exactly.
+        for index in stored["indexes"]:
+            definition = index["definition"]
+            if "public." not in definition and "'" in definition:
+                return True
         return False
     for fk in expected["foreign_keys"]:
         columns = fk["columns"]
@@ -57,7 +65,12 @@ def _redact(value):
     if isinstance(value, list):
         return [_redact(item) for item in value]
     if isinstance(value, dict):
-        return {key: _redact(item) for key, item in value.items()}
+        result = {key: _redact(item) for key, item in value.items()}
+        if "default" in result and re.search(
+            r"password|passwd|secret|token", value.get("name", ""), re.I
+        ):
+            result["default"] = "<redacted>"
+        return result
     return value
 
 
@@ -86,8 +99,8 @@ def schema_diff(expected: dict, actual: dict) -> list[str]:
             old, new = left[key], right[key]
             for field in sorted(old.keys() | new.keys()):
                 if old.get(field, object()) != new.get(field, object()):
-                    a = _redact(old.get(field, "<missing>"))
-                    b = _redact(new.get(field, "<missing>"))
+                    a = _redact(old).get(field, "<missing>")
+                    b = _redact(new).get(field, "<missing>")
                     differences.append(
                         f"{path}.{field}: expected {a!r}, actual {b!r}"
                     )

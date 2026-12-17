@@ -6,6 +6,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg import sql
+from results.database import close_pool
 
 from psql_vcs import PostgresMigrator, URLArgs
 
@@ -202,3 +203,58 @@ def test_diagnostics(db, tmp_path):
         assert "secret" not in data
         assert "position" not in data
         assert json.loads(data)
+
+
+def test_legacy_literal_collision(db):
+    m, _, _ = db
+    ddl = (
+        "CREATE TABLE t(a text); "
+        "CREATE INDEX i ON t(a) WHERE a = 'public.  x'"
+    )
+    old = create_target(db, ddl.replace("public.  x", " x"))
+    idx = old["indexes"][0]
+    idx["definition"] = idx["definition"].replace("public.", "")
+    m._save_schema_diff(old, ddl)
+    with pytest.raises(RuntimeError, match="Scheme not found"):
+        m.migrate_to_last_version()
+
+
+def test_generation_rejects_return_to_earlier_step(db):
+    m, _, name = db
+    initial = create_target(db, "CREATE TABLE t(a int, b int)")
+    m._save_schema_diff(initial, "CREATE TABLE t(a int, b int)")
+    second = deepcopy(initial)
+    second["tables"]["public.t"].append({"name": "c", "type": "integer"})
+    m._save_schema_diff(second, "ALTER TABLE t ADD COLUMN c int")
+    with connect(m) as conn:
+        conn.execute("DROP TABLE t; CREATE TABLE t(b int, a int)")
+    m.test_dsn_obj = type(m.target_dsn_obj)(
+        m.target_dsn_obj.encoded_string() + "_test"
+    )
+    try:
+        with pytest.raises(RuntimeError, match="step 0"):
+            m.create_migration()
+    finally:
+        close_pool(m.target_dsn_obj.encoded_string())
+        close_pool(m.test_dsn_obj.encoded_string())
+        db[1].execute(
+            sql.SQL("DROP DATABASE IF EXISTS {}").format(
+                sql.Identifier(name + "_test")
+            )
+        )
+
+
+def test_password_default(db, tmp_path):
+    m, _, _ = db
+    actual = create_target(
+        db, "CREATE TABLE t(password text DEFAULT 'secret')"
+    )
+    actual["tables"]["public.t"][0]["default"] = "'previous'"
+    m._save_schema_diff(actual, "SELECT 1")
+    m.diagnostics_dir = tmp_path
+    with pytest.raises(RuntimeError) as error:
+        m.migrate_to_last_version()
+    report = str(error.value) + "".join(
+        path.read_text(encoding="utf8") for path in tmp_path.iterdir()
+    )
+    assert "secret" not in report and "previous" not in report

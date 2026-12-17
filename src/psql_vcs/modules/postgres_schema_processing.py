@@ -306,20 +306,7 @@ class PostgresMigrator:
                         sql.SQL(DROP_DATABASE).format(sql.Identifier(name))
                     )
 
-    def _schema_compare(
-        self, schema: dict, *, initial: bool = False
-    ) -> CurrentSchema:
-        """
-        Compare current schema of target database with available in migrations
-        database Return name of chain group, current version in chain and max
-        available version.
-
-        :param schema: Current schema in specific format
-        :type schema: dict
-        :return: Name of chain group, current version in chain and max
-            available version
-        :rtype: CurrentSchema
-        """
+    def _candidates(self, schema: dict, initial: bool = False) -> list[dict]:
         with PostgresRequester(self.migrations_dsn_obj) as requester:
             with requester.cursor(row_factory=dict_row) as cursor:
                 cursor.execute(
@@ -329,33 +316,42 @@ class PostgresMigrator:
                 rows = cursor.fetchall()
 
         actual = _normalize_schema(schema)
-        database = self._get_db_name(self.target_dsn_obj).lstrip("/")
-        context = (
-            f"Database: {database}, group: {self.migration_name}, "
-            f"PostgreSQL: {self._server_version}"
-        )
         if len({row["step"] for row in rows}) != len(rows):
-            raise RuntimeError(f"Duplicate migration steps. {context}")
-        matches = []
-        candidates = rows[:1] if initial else rows
-        for row in candidates:
+            raise RuntimeError(f"Duplicate migration steps. {self._context()}")
+        for row in rows:
             step = row["step"]
             if initial and step != 0:
                 continue
             expected = (
                 actual if row["is_exact"] else _normalize_schema(row["schema"])
             )
-            if expected != actual and needs_replay(expected, actual):
+            if needs_replay(row["schema"], expected, actual):
                 try:
                     expected = self._replay_schema(step)
                 except (PsycopgError, RuntimeError):
                     raise RuntimeError(
                         f"Cannot verify legacy migration at step {step}. "
-                        f"{context}"
+                        f"{self._context()}"
                     ) from None
-            if expected == actual:
-                matches.append(step)
             row["schema"] = expected
+        return rows
+
+    def _context(self) -> str:
+        database = self._get_db_name(self.target_dsn_obj).lstrip("/")
+        return (
+            f"Database: {database}, group: {self.migration_name}, "
+            f"PostgreSQL: {self._server_version}"
+        )
+
+    def _schema_compare(
+        self, schema: dict, *, initial: bool = False
+    ) -> CurrentSchema:
+        """Identify a unique step in this group, or explain the mismatch."""
+        rows = self._candidates(schema, initial)
+        actual = _normalize_schema(schema)
+        context = self._context()
+        candidates = [r for r in rows if not initial or r["step"] == 0]
+        matches = [r["step"] for r in candidates if r["schema"] == actual]
         if not matches:
             details = mismatch(actual, candidates, self.diagnostics_dir)
             raise RuntimeError(f"Scheme not found. {context}\n{details}")
@@ -566,13 +562,6 @@ class PostgresMigrator:
 
         schema = self._extract_schema()
 
-        indistinguishable = False
-        if diff and exists:
-            previous = self._extract_schema(self.test_dsn_obj)
-            indistinguishable = _normalize_schema(schema) == _normalize_schema(
-                previous
-            )
-
         with PostgresRequester(
             self.main_migrations_dsn_obj
         ) as main_database_requester:
@@ -589,13 +578,14 @@ class PostgresMigrator:
                     )
                 )
 
-        if indistinguishable:
-            # The generator also covers objects outside our snapshot.
-            # Do not silently discard DDL or create an ambiguous version.
-            raise RuntimeError(
-                "Generated SQL does not distinguish migration snapshots"
-            )
         if diff:
+            actual = _normalize_schema(schema)
+            for row in self._candidates(schema):
+                if row["schema"] == actual:
+                    raise RuntimeError(
+                        "Generated schema indistinguishable from "
+                        f"step {row['step']}. {self._context()}"
+                    )
             self._save_schema_diff(schema, diff)
         else:
             logger.info("No changes made for %s", self.migration_name)
