@@ -148,7 +148,7 @@ class PostgresMigrator:
                 cursor.execute(CREATE_EXTENSION_UUID)
                 cursor.execute(CREATE_TABLE_SCHEMAS)
 
-    def _extract_schema(self) -> dict:
+    def _extract_schema(self, dsn: PostgresDsn | None = None) -> dict:
         """
         Extract schema in specific format from target database.
 
@@ -158,8 +158,29 @@ class PostgresMigrator:
         schema: dict = {"tables": {}, "indexes": [], "foreign_keys": []}
 
         try:
-            with PostgresRequester(self.target_dsn_obj) as requester:
-                with requester.cursor() as cursor:
+            with PostgresRequester(dsn or self.target_dsn_obj) as requester:
+                with (
+                    requester.cursor() as cursor,
+                    cursor.connection.transaction(),
+                ):
+                    cursor.execute(
+                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                    )
+                    cursor.execute(
+                        "SET LOCAL search_path = pg_catalog, public"
+                    )
+                    cursor.execute("SET LOCAL DateStyle = 'ISO, YMD'")
+                    cursor.execute("SET LOCAL TimeZone = 'UTC'")
+                    cursor.execute("SET LOCAL quote_all_identifiers = off")
+                    cursor.execute(
+                        "SET LOCAL standard_conforming_strings = on"
+                    )
+                    if dsn is None:
+                        self._server_version = (
+                            cursor.connection.info.parameter_status(
+                                "server_version"
+                            )
+                        )
                     cursor.execute(SELECT_COLUMNS_INFO)
                     tables = defaultdict(list)
                     for (
@@ -196,14 +217,11 @@ class PostgresMigrator:
 
                     cursor.execute(SELECT_SCHEMAS_INFO)
                     for sch, tbl, idx_name, idx_def in cursor.fetchall():
-                        clean_def = " ".join(idx_def.split()).replace(
-                            "public.", ""
-                        )
                         schema["indexes"].append(
                             {
                                 "table": f"{sch}.{tbl}",
                                 "name": idx_name,
-                                "definition": clean_def,
+                                "definition": idx_def,
                             }
                         )
 
@@ -217,17 +235,9 @@ class PostgresMigrator:
                         fks[key].ref_table = f"{row[4]}.{row[5]}"
                         fks[key].ref_columns.append(row[6])
                         fks[key].del_upd = f"{row[7]}.{row[8]}"
-                    for v in fks.values():
-                        v.columns.sort()
-                        v.ref_columns.sort()
-
                     schema["foreign_keys"] = [
                         {"constraint_name": k, **asdict(v)}
                         for k, v in sorted(fks.items())
-                    ]
-                    schema["foreign_keys"] = [
-                        {"constraint_name": k, **asdict(v)}
-                        for k, v in fks.items()
                     ]
         except PsycopgError as e:
             raise RuntimeError(f"Connect or request failed: {e}") from None

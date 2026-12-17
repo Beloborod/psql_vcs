@@ -54,27 +54,20 @@ SELECT_SCHEMAS_INFO: LiteralString = """SELECT schemaname, tablename,
                                             indexname;"""
 
 SELECT_TABLE_INFO: LiteralString = """
-                        SELECT
-                            tc.table_schema, tc.table_name, tc.constraint_name,
-                            kcu.column_name,
-                            ccu.table_schema AS fk_schema,
-                            ccu.table_name AS fk_table,
-                            ccu.column_name AS fk_column,
-                            pc.confdeltype as pc_del_type,
-                            pc.confupdtype as pc_upd_type
-                        FROM information_schema.table_constraints tc
-                        JOIN information_schema.key_column_usage kcu
-                          ON tc.constraint_name = kcu.constraint_name
-                         AND tc.table_schema = kcu.table_schema
-                        JOIN information_schema.constraint_column_usage ccu
-                          ON ccu.constraint_name = tc.constraint_name
-                        JOIN pg_constraint pc
-                          ON pc.conname = tc.constraint_name
-                        WHERE tc.constraint_type = 'FOREIGN KEY'
-                            AND tc.table_schema NOT IN
-                                ('pg_catalog', 'information_schema')
-                        ORDER BY tc.table_schema, tc.table_name,
-                                 tc.constraint_name, kcu.ordinal_position;
+    SELECT ns.nspname, t.relname, c.conname, a.attname,
+           rs.nspname, r.relname, b.attname, c.confdeltype, c.confupdtype
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace ns ON ns.oid = t.relnamespace
+    JOIN pg_class r ON r.oid = c.confrelid
+    JOIN pg_namespace rs ON rs.oid = r.relnamespace
+    CROSS JOIN LATERAL unnest(c.conkey, c.confkey)
+        WITH ORDINALITY AS k(src, dst, pos)
+    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.src
+    JOIN pg_attribute b ON b.attrelid = r.oid AND b.attnum = k.dst
+    WHERE c.contype = 'f'
+      AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
+    ORDER BY c.oid, k.pos;
                     """
 
 SELECT_ALL_MIGRATIONS: LiteralString = """SELECT * FROM migrations.schemas;"""
