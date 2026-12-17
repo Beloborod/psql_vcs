@@ -171,3 +171,34 @@ def test_duplicate_steps(db):
         conn.execute("UPDATE migrations.schemas SET step=0")
     with pytest.raises(RuntimeError, match="Duplicate"):
         m.migrate_to_last_version()
+
+
+def test_diagnostics(db, tmp_path):
+    m, _, name = db
+    actual = create_target(db, "CREATE TABLE t(a int DEFAULT 1)")
+    with pytest.raises(RuntimeError, match="No saved migrations"):
+        m.migrate_to_last_version()
+    assert not list(tmp_path.iterdir())
+    near = deepcopy(actual)
+    col = near["tables"]["public.t"][0]
+    col["default"] = "'postgresql://me:secret@host/db'"
+    m._save_schema_diff(near, "SELECT 'secret'")
+    col["nullable"] = False
+    m._save_schema_diff(near, "SELECT 2")
+    with pytest.raises(RuntimeError) as error:
+        PostgresMigrator(
+            URLArgs(
+                m.target_dsn_obj.encoded_string(),
+                migrations_database_url=m.migrations_dsn_obj.encoded_string(),
+            ),
+            diagnostics_dir=tmp_path,
+        ).migrate_to_last_version()
+    message = str(error.value)
+    for text in (name, "PostgreSQL", "step 0", "public.t.a.default"):
+        assert text in message
+    assert "secret" not in message
+    for key in ("actual", "expected", "diff"):
+        data = (tmp_path / f"schema_{key}.json").read_text(encoding="utf8")
+        assert "secret" not in data
+        assert "position" not in data
+        assert json.loads(data)

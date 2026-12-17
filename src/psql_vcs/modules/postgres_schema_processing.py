@@ -4,6 +4,7 @@ import logging
 from collections import defaultdict
 from dataclasses import asdict
 from json import dump, load
+from pathlib import Path
 from typing import LiteralString, cast
 from uuid import uuid4
 
@@ -36,13 +37,18 @@ from ..sql import (
     SELECT_TABLE_INFO,
 )
 from . import PostgresRequester
-from .schema_identity import _normalize_schema, needs_replay
+from .schema_identity import _normalize_schema, mismatch, needs_replay
 
 logger = logging.getLogger(__name__)
 
 
 class PostgresMigrator:
-    def __init__(self, args: AuthArgs | URLArgs) -> None:
+    def __init__(
+        self,
+        args: AuthArgs | URLArgs,
+        *,
+        diagnostics_dir: str | Path | None = None,
+    ) -> None:
         """
         Initialize Postgres Migrator, create migrations db if not exists.
 
@@ -105,6 +111,10 @@ class PostgresMigrator:
             self.target_main_dsn_obj = args.dsn_target_main_database
 
         self.migration_name = args.migration_name
+        self.diagnostics_dir = (
+            Path(diagnostics_dir) if diagnostics_dir else None
+        )
+        self._server_version = None
         self.__create_migrations_db()
 
     @staticmethod
@@ -319,12 +329,16 @@ class PostgresMigrator:
                 rows = cursor.fetchall()
 
         actual = _normalize_schema(schema)
+        database = self._get_db_name(self.target_dsn_obj).lstrip("/")
+        context = (
+            f"Database: {database}, group: {self.migration_name}, "
+            f"PostgreSQL: {self._server_version}"
+        )
         if len({row["step"] for row in rows}) != len(rows):
-            raise RuntimeError(
-                f"Duplicate migration steps in {self.migration_name}"
-            )
+            raise RuntimeError(f"Duplicate migration steps. {context}")
         matches = []
-        for row in rows:
+        candidates = rows[:1] if initial else rows
+        for row in candidates:
             step = row["step"]
             if initial and step != 0:
                 continue
@@ -336,14 +350,19 @@ class PostgresMigrator:
                     expected = self._replay_schema(step)
                 except (PsycopgError, RuntimeError):
                     raise RuntimeError(
-                        f"Cannot verify legacy migration at step {step}"
+                        f"Cannot verify legacy migration at step {step}. "
+                        f"{context}"
                     ) from None
             if expected == actual:
                 matches.append(step)
+            row["schema"] = expected
         if not matches:
-            raise RuntimeError("Scheme not found")
+            details = mismatch(actual, candidates, self.diagnostics_dir)
+            raise RuntimeError(f"Scheme not found. {context}\n{details}")
         if len(matches) != 1:
-            raise RuntimeError(f"Ambiguous migration steps: {matches}")
+            raise RuntimeError(
+                f"Ambiguous migration steps: {matches}. {context}"
+            )
         return CurrentSchema(self.migration_name, matches[0], rows[-1]["step"])
 
     def _generate_map(

@@ -93,3 +93,15 @@ def test_key_order(snapshot):
         index = changed["indexes"][i]
         index["definition"] = index["definition"].replace(pair, pair[::-1])
         assert before != normalize(changed)
+
+
+def test_diff_by_name(snapshot):
+    from psql_vcs.modules.schema_identity import schema_diff
+
+    actual = deepcopy(snapshot)
+    actual["tables"]["public.t"].insert(0, {"name": "aa"})
+    actual["tables"]["public.t"][2]["nullable"] = True
+    diff = schema_diff(normalize(snapshot), normalize(actual))
+    assert len(diff) == 2
+    assert any("public.t.a.nullable" in line for line in diff)
+    assert any("public.t.aa" in line for line in diff)

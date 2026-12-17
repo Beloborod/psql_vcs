@@ -2,7 +2,9 @@
 
 import re
 from copy import deepcopy
+from json import dumps
 from operator import itemgetter
+from pathlib import Path
 
 # Only accept the relation slot of a PostgreSQL-generated CREATE INDEX.
 # In particular, never rewrite literals, expressions or predicates.
@@ -45,3 +47,75 @@ def needs_replay(expected: dict, actual: dict) -> bool:
             ).replace("public.", "")
         return legacy == expected["indexes"]
     return False
+
+
+def _redact(value):
+    if isinstance(value, str) and re.search(
+        r"(?i)://|password\s*=|passwd\s*=", value
+    ):
+        return "<redacted>"
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact(item) for key, item in value.items()}
+    return value
+
+
+def _objects(schema: dict) -> dict:
+    objects = {}
+    for table, columns in schema["tables"].items():
+        for column in columns:
+            objects["column", table, column["name"]] = column
+    for index in schema["indexes"]:
+        objects["index", index["table"], index["name"]] = index
+    for fk in schema["foreign_keys"]:
+        objects["fk", fk["constraint_name"]] = fk
+    return objects
+
+
+def schema_diff(expected: dict, actual: dict) -> list[str]:
+    left, right = _objects(expected), _objects(actual)
+    differences = []
+    for key in sorted(left.keys() | right.keys()):
+        path = key[0] + " " + ".".join(key[1:])
+        if key not in left:
+            differences.append(f"Unexpected {path}")
+        elif key not in right:
+            differences.append(f"Missing {path}")
+        else:
+            old, new = left[key], right[key]
+            for field in sorted(old.keys() | new.keys()):
+                if old.get(field, object()) != new.get(field, object()):
+                    a = _redact(old.get(field, "<missing>"))
+                    b = _redact(new.get(field, "<missing>"))
+                    differences.append(
+                        f"{path}.{field}: expected {a!r}, actual {b!r}"
+                    )
+    return differences
+
+
+def mismatch(actual: dict, rows: list[dict], directory: Path | None) -> str:
+    expected = None
+    differences = []
+    closest = "No saved migrations"
+    for row in rows:
+        candidate = row["schema"]
+        diff = schema_diff(candidate, actual)
+        if expected is None or len(diff) < len(differences):
+            expected, differences = candidate, diff
+            closest = f"Closest migration: step {row['step']} ({row['id']})"
+    if directory is not None:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            for key, data in (
+                ("actual", actual),
+                ("expected", expected),
+                ("diff", differences),
+            ):
+                (directory / f"schema_{key}.json").write_text(
+                    dumps(_redact(data), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+        except OSError:
+            closest += "\nUnable to write schema diagnostics"
+    return "\n".join([closest, *differences])
